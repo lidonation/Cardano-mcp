@@ -168,43 +168,16 @@ export interface GovernanceProposal {
   meta_hash: string | null;
   deposit: string;
   return_address: string;
+  withdrawal_lovelace: string | null;
   ratified_epoch: number | null;
   enacted_epoch: number | null;
   dropped_epoch: number | null;
   expired_epoch: number | null;
 }
 
-export interface DRepInfo {
-  drep_id: string; // bech32 drep1...
-  hex: string;
-  has_script: boolean;
-  registered: boolean;
-  retired: boolean;
-  deposit: string;
-  active_epoch_no: number | null;
-  meta_url: string | null;
-  meta_hash: string | null;
-  voting_power: string | null;
-}
+export type DRepStatus = "active" | "inactive" | "retired" | "unregistered";
 
-export interface Vote {
-  proposal_id: string;
-  voter_role: VoterRole;
-  voter_id: string;
-  vote: VoteChoice;
-  tx_hash: string;
-  block_time: number;
-  meta_url: string | null;
-  meta_hash: string | null;
-}
-
-export interface CommitteeMember {
-  cc_hot_id: string;
-  cc_cold_id: string;
-  status: "active" | "expired" | "resigned" | "unrecognized";
-  expiration_epoch: number | null;
-  has_script: boolean;
-}
+export type CommitteeMemberStatus = "active" | "expired" | "resigned" | "not_authorized";
 
 export interface ScriptInfo {
   script_hash: string;

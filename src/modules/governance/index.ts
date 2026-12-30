@@ -1,15 +1,25 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { koios } from "../../lib/koios.js";
+import { koios, koiosAll } from "../../lib/koios.js";
+import {
+  parseConstitution,
+  proposalFilter,
+  toCommitteeMemberStatus,
+  toDRepStatus,
+  toGovActionType,
+  toGovernanceProposal,
+  toVoteChoice,
+  toVoterRole,
+} from "../../lib/koios-governance.js";
 import type {
-  DRepInfo,
-  GovernanceProposal,
-  Vote,
-  CommitteeMember,
-  GovActionType,
-  ProposalStatus,
-  VoterRole,
-} from "../../types/cardano.js";
+  KoiosCommitteeInfo,
+  KoiosDRepInfo,
+  KoiosDRepListItem,
+  KoiosProposal,
+  KoiosProposalVote,
+  KoiosVoterVote,
+} from "../../lib/koios-governance.js";
+import type { GovActionType, ProposalStatus, VoterRole } from "../../types/cardano.js";
 
 // Gateways are tried in order; the first one to serve valid JSON wins.
 // A single hardcoded gateway is a single point of failure for every
@@ -75,27 +85,12 @@ interface CipMetadataBody {
   qualifications?: string;
   paymentAddress?: string;
   references?: CipReference[];
-  withdrawal_amount?: string;
   [key: string]: unknown;
 }
 
 interface CipMetadataDocument {
   body?: CipMetadataBody;
   [key: string]: unknown;
-}
-
-// Koios' /proposal_list response carries a couple of fields the shared
-// GovernanceProposal type doesn't model: the parsed on-chain metadata blob
-// (when Koios has indexed it) and, for TreasuryWithdrawal actions, the
-// withdrawal amount.
-interface RawGovernanceProposal extends GovernanceProposal {
-  meta_json?: CipMetadataDocument | null;
-  withdrawal_amount?: string | null;
-}
-
-// /drep_votes additionally tags each vote with the action type being voted on.
-interface DRepVote extends Vote {
-  gov_action_type?: string | null;
 }
 
 // ── IPFS helpers ─────────────────────────────────────────────────────────────
@@ -138,6 +133,12 @@ async function fetchCip100(url: string | null): Promise<CipMetadataDocument | nu
   return null;
 }
 
+// Anyone can submit a proposal, and nothing on chain checks its metadata, so a
+// field that should be text can hold any JSON value.
+function textOrNull(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
 function extractProposalMeta(doc: CipMetadataDocument | null | undefined): {
   title: string | null;
   abstract: string | null;
@@ -146,10 +147,10 @@ function extractProposalMeta(doc: CipMetadataDocument | null | undefined): {
 } {
   const body = doc?.body ?? {};
   return {
-    title:      body.title      ?? null,
-    abstract:   body.abstract   ?? null,
-    rationale:  body.rationale  ?? null,
-    motivation: body.motivation ?? null,
+    title:      textOrNull(body.title),
+    abstract:   textOrNull(body.abstract),
+    rationale:  textOrNull(body.rationale),
+    motivation: textOrNull(body.motivation),
   };
 }
 
@@ -214,6 +215,48 @@ function lovelaceToAda(lovelace: string | number | null | undefined): string | n
   return (Number(String(lovelace)) / 1_000_000).toFixed(0);
 }
 
+async function currentEpoch(): Promise<number> {
+  const [tip] = await koios<Array<{ epoch_no: number }>>("/tip");
+  if (!tip) throw new Error("No chain tip returned from Koios");
+  return tip.epoch_no;
+}
+
+const VOTING_POWER_TIMEOUT_MS = 20_000;
+
+/**
+ * Current voting power of every DRep, or null if Koios fails or takes too long.
+ * /drep_list has no voting power, and /drep_info would need every ID in a request
+ * body that Koios limits to 1 kB. This endpoint takes about 3 s on mainnet, but
+ * more than 20 s per page on preview.
+ */
+async function fetchVotingPowers(epoch: number): Promise<Map<string, string> | null> {
+  try {
+    const rows = await koiosAll<{ drep_id: string; amount: string }>(
+      `/drep_voting_power_history?_epoch_no=${epoch}&order=drep_id.asc`,
+      undefined,
+      AbortSignal.timeout(VOTING_POWER_TIMEOUT_MS)
+    );
+    return new Map(rows.map((r) => [r.drep_id, r.amount]));
+  } catch {
+    return null;
+  }
+}
+
+async function findProposal(proposalId: string): Promise<KoiosProposal<CipMetadataDocument>> {
+  const [proposal] = await koios<KoiosProposal<CipMetadataDocument>[]>(
+    `/proposal_list?${proposalFilter(proposalId)}`
+  );
+  if (!proposal) throw new Error(`Proposal ${proposalId} not found`);
+  return proposal;
+}
+
+// /proposal_votes only accepts the bech32 ID.
+async function fetchProposalVotes(bech32ProposalId: string): Promise<KoiosProposalVote[]> {
+  return koiosAll<KoiosProposalVote>("/proposal_votes?order=block_time.desc,voter_id.asc", {
+    _proposal_id: bech32ProposalId,
+  });
+}
+
 /**
  * Full CIP-1694 governance module — 13 tools.
  *
@@ -259,46 +302,40 @@ export function registerGovernanceModule(server: McpServer): void {
     },
     async ({ status, action_type }) => {
       try {
-        const body: Record<string, unknown> = {};
-        if (status) body["_proposal_status"] = status;
+        const raw = await koiosAll<KoiosProposal<CipMetadataDocument>>(
+          "/proposal_list?order=block_time.desc,proposal_id.asc"
+        );
 
-        const raw = await koios<RawGovernanceProposal[]>("/proposal_list", body);
-
-        const filtered = action_type
-          ? raw.filter((p) => p.gov_action_type === action_type)
-          : raw;
+        const filtered = raw
+          .map((p) => ({ proposal: toGovernanceProposal(p), metaJson: p.meta_json }))
+          .filter(({ proposal }) => !status || proposal.proposal_status === status)
+          .filter(({ proposal }) => !action_type || proposal.gov_action_type === action_type);
 
         // Enrich each proposal with IPFS metadata where Koios hasn't indexed it
         const enriched = await Promise.all(
-          filtered.map(async (p) => {
-            let meta = extractProposalMeta(p.meta_json ?? {});
+          filtered.map(async ({ proposal: p, metaJson }) => {
+            let meta = extractProposalMeta(metaJson);
 
             if (!meta.title && p.meta_url) {
               const doc = await fetchCip100(p.meta_url);
               if (doc) meta = extractProposalMeta(doc);
             }
 
-            // Withdrawal amount (present in meta_json for TreasuryWithdrawal proposals)
-            const withdrawalLovelace: string | null =
-              p.meta_json?.body?.withdrawal_amount ??
-              p.withdrawal_amount ??
-              null;
-
             return {
               proposal_id:      p.proposal_id,
               tx_hash:          p.tx_hash,
-              cert_index:       p.cert_index ?? 0,
+              cert_index:       p.cert_index,
               gov_action_type:  p.gov_action_type,
               proposal_status:  p.proposal_status,
               epoch_no:         p.epoch_no,
               epoch_expiry:     p.epoch_expiry,
-              deposit_lovelace: p.deposit ?? null,
-              meta_url:         p.meta_url ?? null,
+              deposit_lovelace: p.deposit,
+              meta_url:         p.meta_url,
               // Enriched fields:
               title:                 meta.title,
               abstract:              meta.abstract ? meta.abstract.slice(0, 300) : null,
-              withdrawal_lovelace:   withdrawalLovelace,
-              withdrawal_ada:        lovelaceToAda(withdrawalLovelace),
+              withdrawal_lovelace:   p.withdrawal_lovelace,
+              withdrawal_ada:        lovelaceToAda(p.withdrawal_lovelace),
             };
           })
         );
@@ -332,19 +369,12 @@ export function registerGovernanceModule(server: McpServer): void {
     },
     async ({ proposal_id }) => {
       try {
-        const [proposals, votes] = await Promise.all([
-          koios<RawGovernanceProposal[]>("/proposal_list", { _proposal_ids: [proposal_id] }),
-          koios<Vote[]>("/proposal_votes", { _proposal_id: proposal_id }).catch(() => [] as Vote[]),
-        ]);
-
-        if (proposals.length === 0) {
-          throw new Error(`Proposal ${proposal_id} not found`);
-        }
-
-        const p = proposals[0]!;
+        const raw = await findProposal(proposal_id);
+        const votes = await fetchProposalVotes(raw.proposal_id);
+        const p = toGovernanceProposal(raw);
 
         // Enrich with full IPFS metadata
-        let meta = extractProposalMeta(p.meta_json ?? {});
+        let meta = extractProposalMeta(raw.meta_json);
         if (!meta.title && p.meta_url) {
           const doc = await fetchCip100(p.meta_url);
           if (doc) meta = extractProposalMeta(doc);
@@ -355,13 +385,10 @@ export function registerGovernanceModule(server: McpServer): void {
         const byRole: Record<string, { yes: number; no: number; abstain: number }> = {};
 
         for (const v of votes) {
-          const choice = (v.vote ?? "").toLowerCase() as "yes" | "no" | "abstain";
-          const role   = (v.voter_role ?? "unknown").toLowerCase();
-          if (!byRole[role]) byRole[role] = { yes: 0, no: 0, abstain: 0 };
-          if (choice === "yes" || choice === "no" || choice === "abstain") {
-            tally[choice]++;
-            byRole[role][choice]++;
-          }
+          const choice = toVoteChoice(v.vote);
+          const roleTally = (byRole[toVoterRole(v.voter_role)] ??= { yes: 0, no: 0, abstain: 0 });
+          tally[choice]++;
+          roleTally[choice]++;
         }
 
         const total = tally.yes + tally.no + tally.abstain;
@@ -371,21 +398,19 @@ export function registerGovernanceModule(server: McpServer): void {
 
         const outcome = predictOutcome(tally);
 
-        const withdrawalLovelace: string | null = p.meta_json?.body?.withdrawal_amount ?? p.withdrawal_amount ?? null;
-
         return ok({
           proposal_id:      p.proposal_id,
           tx_hash:          p.tx_hash,
-          cert_index:       p.cert_index ?? 0,
+          cert_index:       p.cert_index,
           gov_action_type:  p.gov_action_type,
           proposal_status:  p.proposal_status,
           epoch_no:         p.epoch_no,
           epoch_expiry:     p.epoch_expiry,
           deposit_lovelace: p.deposit,
-          meta_url:         p.meta_url ?? null,
-          return_address:   p.return_address ?? null,
-          withdrawal_lovelace: withdrawalLovelace,
-          withdrawal_ada:      lovelaceToAda(withdrawalLovelace),
+          meta_url:         p.meta_url,
+          return_address:   p.return_address,
+          withdrawal_lovelace: p.withdrawal_lovelace,
+          withdrawal_ada:      lovelaceToAda(p.withdrawal_lovelace),
           // Full IPFS metadata
           title:      meta.title,
           abstract:   meta.abstract,
@@ -415,7 +440,7 @@ export function registerGovernanceModule(server: McpServer): void {
     "get_proposal_votes",
     "Get all votes cast on a specific governance proposal. " +
       "Returns votes from DReps, SPOs, and Constitutional Committee members. " +
-      "Each vote includes: voter ID, role, choice (yes/no/abstain), and transaction info.",
+      "Each vote includes: voter ID, role, choice (yes/no/abstain), time, and rationale URL.",
     {
       proposal_id: z
         .string()
@@ -427,7 +452,15 @@ export function registerGovernanceModule(server: McpServer): void {
     },
     async ({ proposal_id, voter_role }) => {
       try {
-        const votes = await koios<Vote[]>("/proposal_votes", { _proposal_id: proposal_id });
+        const bech32Id = proposal_id.includes("#")
+          ? (await findProposal(proposal_id)).proposal_id
+          : proposal_id;
+
+        const votes = (await fetchProposalVotes(bech32Id)).map((v) => ({
+          ...v,
+          voter_role: toVoterRole(v.voter_role),
+          vote: toVoteChoice(v.vote),
+        }));
 
         const filtered = voter_role
           ? votes.filter((v) => v.voter_role === voter_role)
@@ -466,29 +499,38 @@ export function registerGovernanceModule(server: McpServer): void {
     },
     async ({ status }) => {
       try {
-        const dreps = await koios<DRepInfo[]>("/drep_list");
+        const epoch = await currentEpoch();
+        const [dreps, votingPowers] = await Promise.all([
+          koiosAll<KoiosDRepListItem>("/drep_list?order=drep_id.asc"),
+          fetchVotingPowers(epoch),
+        ]);
 
-        const filtered =
-          status === "any"
-            ? dreps
-            : status === "registered"
-            ? dreps.filter((d) => d.registered && !d.retired)
-            : dreps.filter((d) => d.retired);
+        const filtered = dreps
+          .filter((d) => status === "any" || d.registered === (status === "registered"))
+          .map((d) => ({
+            ...d,
+            voting_power: votingPowers && (votingPowers.get(d.drep_id) ?? "0"),
+          }));
 
-        const totalVotingPower = filtered.reduce((sum, d) => sum + BigInt(d.voting_power ?? 0), 0n);
+        const totalVotingPower =
+          votingPowers &&
+          filtered.reduce((sum, d) => sum + BigInt(d.voting_power ?? 0), 0n).toString();
 
         return ok({
           count: filtered.length,
-          total_voting_power_lovelace: totalVotingPower.toString(),
-          total_voting_power_ada: lovelaceToAda(totalVotingPower.toString()),
+          epoch,
+          total_voting_power_lovelace: totalVotingPower,
+          total_voting_power_ada: lovelaceToAda(totalVotingPower),
+          ...(!votingPowers && {
+            note: "Koios did not return voting power for the full list, so it is null here. Use get_drep_info for a single DRep.",
+          }),
           dreps: filtered.map((d) => ({
             drep_id:           d.drep_id,
             voting_power_ada:  lovelaceToAda(d.voting_power),
             voting_power_lovelace: d.voting_power,
             registered:        d.registered,
-            retired:           d.retired,
+            retired:           !d.registered,
             has_script:        d.has_script,
-            meta_url:          d.meta_url,
           })),
         });
       } catch (e: unknown) {
@@ -506,7 +548,7 @@ export function registerGovernanceModule(server: McpServer): void {
     },
     async ({ drep_id }) => {
       try {
-        const dreps = await koios<DRepInfo[]>("/drep_info", { _drep_ids: [drep_id] });
+        const dreps = await koios<KoiosDRepInfo[]>("/drep_info", { _drep_ids: [drep_id] });
         if (dreps.length === 0) throw new Error(`DRep ${drep_id} not found`);
 
         const d = dreps[0]!;
@@ -517,7 +559,9 @@ export function registerGovernanceModule(server: McpServer): void {
 
         return ok({
           ...d,
-          voting_power_ada: lovelaceToAda(d.voting_power),
+          status: toDRepStatus(d),
+          voting_power_lovelace: d.amount,
+          voting_power_ada: lovelaceToAda(d.amount),
           identity,
         });
       } catch (e: unknown) {
@@ -539,11 +583,17 @@ export function registerGovernanceModule(server: McpServer): void {
     },
     async ({ drep_id }) => {
       try {
-        // Fetch DRep info and votes in parallel
-        const [dreps, votes] = await Promise.all([
-          koios<DRepInfo[]>("/drep_info", { _drep_ids: [drep_id] }),
-          koios<DRepVote[]>("/drep_votes", { _drep_id: drep_id }).catch(() => [] as DRepVote[]),
+        // /drep_votes does not say what kind of proposal each vote was on.
+        const [dreps, votes, proposals] = await Promise.all([
+          koios<KoiosDRepInfo[]>("/drep_info", { _drep_ids: [drep_id] }),
+          koiosAll<KoiosVoterVote>("/drep_votes?order=block_time.desc,proposal_id.asc", { _drep_id: drep_id }),
+          koiosAll<Pick<KoiosProposal, "proposal_id" | "proposal_type">>(
+            "/proposal_list?select=proposal_id,proposal_type&order=proposal_id.asc"
+          ),
         ]);
+        const actionTypeById = new Map(
+          proposals.map((p) => [p.proposal_id, toGovActionType(p.proposal_type)])
+        );
 
         if (dreps.length === 0) throw new Error(`DRep ${drep_id} not found`);
         const d = dreps[0]!;
@@ -557,13 +607,11 @@ export function registerGovernanceModule(server: McpServer): void {
         const byActionType: Record<string, { yes: number; no: number; abstain: number }> = {};
 
         for (const v of votes) {
-          const choice = (v.vote ?? "").toLowerCase() as "yes" | "no" | "abstain";
-          const actionType: string = v.gov_action_type ?? "Unknown";
-          if (!byActionType[actionType]) byActionType[actionType] = { yes: 0, no: 0, abstain: 0 };
-          if (choice === "yes" || choice === "no" || choice === "abstain") {
-            totals[choice]++;
-            byActionType[actionType][choice]++;
-          }
+          const choice = toVoteChoice(v.vote);
+          const actionType = actionTypeById.get(v.proposal_id) ?? "Unknown";
+          const typeTally = (byActionType[actionType] ??= { yes: 0, no: 0, abstain: 0 });
+          totals[choice]++;
+          typeTally[choice]++;
         }
 
         const totalVotes = totals.yes + totals.no + totals.abstain;
@@ -582,24 +630,24 @@ export function registerGovernanceModule(server: McpServer): void {
         // Most recent 10 votes
         const recentVotes = votes
           .slice()
-          .sort((a, b) => (b.block_time ?? 0) - (a.block_time ?? 0))
+          .sort((a, b) => b.block_time - a.block_time)
           .slice(0, 10)
           .map((v) => ({
             proposal_id:    v.proposal_id,
-            gov_action_type: v.gov_action_type ?? null,
-            vote:           v.vote,
-            tx_hash:        v.tx_hash,
-            meta_url:       v.meta_url ?? null,
+            gov_action_type: actionTypeById.get(v.proposal_id) ?? null,
+            vote:           toVoteChoice(v.vote),
+            tx_hash:        v.vote_tx_hash,
+            meta_url:       v.meta_url,
           }));
 
         return ok({
           drep_id:               d.drep_id,
-          status:                d.retired ? "retired" : d.registered ? "active" : "unregistered",
-          voting_power_lovelace: d.voting_power,
-          voting_power_ada:      lovelaceToAda(d.voting_power),
+          status:                toDRepStatus(d),
+          voting_power_lovelace: d.amount,
+          voting_power_ada:      lovelaceToAda(d.amount),
           deposit_lovelace:      d.deposit,
           has_script:            d.has_script,
-          registered_epoch:      d.active_epoch_no,
+          expires_epoch:         d.expires_epoch_no,
           meta_url:              d.meta_url,
           identity,
           voting_stats:  votingStats,
@@ -621,7 +669,7 @@ export function registerGovernanceModule(server: McpServer): void {
     },
     async ({ drep_id }) => {
       try {
-        const votes = await koios<Vote[]>("/drep_votes", { _drep_id: drep_id });
+        const votes = await koios<KoiosVoterVote[]>("/drep_votes", { _drep_id: drep_id });
         return ok({ drep_id, vote_count: votes.length, votes });
       } catch (e: unknown) {
         return err(e instanceof Error ? e.message : String(e));
@@ -638,11 +686,11 @@ export function registerGovernanceModule(server: McpServer): void {
     },
     async ({ drep_id }) => {
       try {
-        const delegators = await koios<Array<{
+        const delegators = await koiosAll<{
           stake_address: string;
           amount: string;
-          active_epoch_no: number;
-        }>>("/drep_delegators", { _drep_id: drep_id });
+          epoch_no: number;
+        }>("/drep_delegators?order=epoch_no.desc,stake_address.asc", { _drep_id: drep_id });
 
         const totalDelegated = delegators.reduce((sum, d) => sum + BigInt(d.amount), 0n);
 
@@ -669,10 +717,23 @@ export function registerGovernanceModule(server: McpServer): void {
     {},
     async () => {
       try {
-        const members = await koios<CommitteeMember[]>("/committee_info");
-        const active  = members.filter((m) => m.status === "active");
-        const expired = members.filter((m) => m.status === "expired");
-        return ok({ total_members: members.length, active_count: active.length, expired_count: expired.length, members });
+        const [epoch, [committee]] = await Promise.all([
+          currentEpoch(),
+          koios<KoiosCommitteeInfo[]>("/committee_info"),
+        ]);
+        const members = (committee?.members ?? []).map((m) => ({
+          ...m,
+          status: toCommitteeMemberStatus(m, epoch),
+        }));
+
+        return ok({
+          total_members:      members.length,
+          active_count:       members.filter((m) => m.status === "active").length,
+          expired_count:      members.filter((m) => m.status === "expired").length,
+          quorum_numerator:   committee?.quorum_numerator ?? null,
+          quorum_denominator: committee?.quorum_denominator ?? null,
+          members,
+        });
       } catch (e: unknown) {
         return err(e instanceof Error ? e.message : String(e));
       }
@@ -688,7 +749,7 @@ export function registerGovernanceModule(server: McpServer): void {
     },
     async ({ cc_hot_id }) => {
       try {
-        const votes = await koios<Vote[]>("/committee_votes", { _cc_hot_id: cc_hot_id });
+        const votes = await koios<KoiosVoterVote[]>("/committee_votes", { _cc_hot_id: cc_hot_id });
         return ok({ cc_hot_id, vote_count: votes.length, votes });
       } catch (e: unknown) {
         return err(e instanceof Error ? e.message : String(e));
@@ -716,7 +777,7 @@ export function registerGovernanceModule(server: McpServer): void {
           spo: "_pool_bech32",
           committee: "_cc_hot_id",
         };
-        const votes = await koios<Vote[]>(endpointMap[voter_role], { [bodyKeyMap[voter_role]]: voter_id });
+        const votes = await koios<KoiosVoterVote[]>(endpointMap[voter_role], { [bodyKeyMap[voter_role]]: voter_id });
         return ok({ voter_id, voter_role, vote_count: votes.length, votes });
       } catch (e: unknown) {
         return err(e instanceof Error ? e.message : String(e));
@@ -734,13 +795,11 @@ export function registerGovernanceModule(server: McpServer): void {
     {},
     async () => {
       try {
-        const totals = await koios<Array<{
+        const [latest] = await koios<Array<{
           treasury: string;
           reserves: string;
           epoch_no: number;
-        }>>("/totals");
-
-        const latest = totals[totals.length - 1];
+        }>>("/totals?order=epoch_no.desc&limit=1");
         if (!latest) throw new Error("No totals data returned from Koios");
 
         const treasuryLovelace = BigInt(latest.treasury);
@@ -766,21 +825,20 @@ export function registerGovernanceModule(server: McpServer): void {
     {},
     async () => {
       try {
-        const constitution = await koios<Array<{
-          url: string;
-          data_hash: string;
-          script_hash: string | null;
-          epoch_no: number;
-        }>>("/constitution");
-
-        const latest = constitution[constitution.length - 1];
-        if (!latest) throw new Error("No constitution data returned from Koios");
+        // Koios has no constitution endpoint, so read it from the action that enacted it.
+        const [latest] = await koios<KoiosProposal[]>(
+          "/proposal_list?proposal_type=eq.NewConstitution&enacted_epoch=not.is.null&order=enacted_epoch.desc&limit=1"
+        );
+        if (!latest) {
+          throw new Error(
+            "No constitution has been enacted by governance action on this network, so Koios has no record of it"
+          );
+        }
 
         return ok({
-          epoch:       latest.epoch_no,
-          url:         latest.url,
-          data_hash:   latest.data_hash,
-          script_hash: latest.script_hash,
+          epoch:       latest.enacted_epoch,
+          proposal_id: latest.proposal_id,
+          ...parseConstitution(latest.proposal_description),
         });
       } catch (e: unknown) {
         return err(e instanceof Error ? e.message : String(e));

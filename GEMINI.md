@@ -163,12 +163,15 @@ All 12 tools are implemented. Just import and register in `src/index.ts`.
 ### Koios client (`lib/koios.ts`)
 ```typescript
 // POST with body (most endpoints)
-const result = await koios<ProposalList[]>("/proposal_list", {
-  _proposal_status: "active"
+const result = await koios<KoiosDRepInfo[]>("/drep_info", {
+  _drep_ids: [drepId]
 });
 
-// GET (list endpoints)
-const dreps = await koios<DRepInfo[]>("/drep_list");
+// GET, with PostgREST filters in the query string
+const totals = await koios<Totals[]>("/totals?order=epoch_no.desc&limit=1");
+
+// Every page of a list that can exceed 1000 rows (Koios truncates silently)
+const dreps = await koiosAll<KoiosDRepListItem>("/drep_list?order=drep_id.asc");
 ```
 
 Always include retry with exponential backoff for 429s.

@@ -152,7 +152,8 @@ cardano-mcp/
 │   ├── index.ts                     ← MCP entry, registers all 6 modules, prints boot banner
 │   ├── config.ts                    ← env vars, network URLs, lovelaceToAda helper
 │   ├── lib/
-│   │   ├── koios.ts                 ← Koios client, retry + exponential backoff
+│   │   ├── koios.ts                 ← Koios client, retry + exponential backoff, paging
+│   │   ├── koios-governance.ts      ← Koios governance row types, mapped to our names
 │   │   ├── blockfrost.ts            ← Blockfrost client + blockfrostPost helper
 │   │   ├── maestro.ts               ← Maestro client
 │   │   ├── kupo.ts                  ← Kupo client
@@ -250,7 +251,10 @@ cardano-mcp/
 ```typescript
 // Koios — POST with body (most endpoints), omit body for GET
 const blocks = await koios<BlockInfo[]>("/block_info", { _block_hashes: [hash] });
-const dreps  = await koios<DRepInfo[]>("/drep_list");
+const totals = await koios<Totals[]>("/totals?order=epoch_no.desc&limit=1");
+
+// Every page of a list that can exceed 1000 rows (Koios truncates silently)
+const dreps = await koiosAll<KoiosDRepListItem>("/drep_list?order=drep_id.asc");
 
 // Blockfrost — always GET unless using blockfrostPost
 const params = await blockfrost<ProtocolParams>("/epochs/latest/parameters");

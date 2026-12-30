@@ -60,7 +60,7 @@ Proposals use two formats:
 1. **CIP-129 bech32**: `gov_action1...` — human-readable, preferred
 2. **txHash#certIndex**: `abc123...#0` — low-level format from chain data
 
-The Koios API accepts both formats in `_proposal_ids`.
+The proposal tools accept both formats.
 
 ## Thresholds
 

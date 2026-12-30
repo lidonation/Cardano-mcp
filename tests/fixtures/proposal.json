@@ -1,19 +1,27 @@
 [
   {
+    "block_time": 1797952728,
     "proposal_id": "gov_action1qpqzklrt8se9ev9s5x0gqwlz6g0g4yt5tqygqdyq7qpsx4s3y2s4s5wvpa",
-    "tx_hash": "abc123def456abc123def456abc123def456abc123def456abc123def456abcd",
-    "cert_index": 0,
-    "gov_action_type": "InfoAction",
-    "epoch_no": 450,
-    "epoch_expiry": 456,
-    "proposal_status": "active",
-    "meta_url": "https://example.com/proposal.json",
-    "meta_hash": "abc123",
+    "proposal_tx_hash": "abc123def456abc123def456abc123def456abc123def456abc123def456abcd",
+    "proposal_index": 0,
+    "proposal_type": "InfoAction",
+    "proposal_description": { "tag": "InfoAction" },
+    "previous_gov_action_proposal_id": null,
     "deposit": "1000000000",
     "return_address": "stake1uxyz",
+    "proposed_epoch": 450,
     "ratified_epoch": null,
     "enacted_epoch": null,
     "dropped_epoch": null,
-    "expired_epoch": null
+    "expired_epoch": null,
+    "expiration": 456,
+    "meta_url": "https://example.com/proposal.json",
+    "meta_hash": "abc123",
+    "meta_json": { "body": { "title": "Test proposal", "abstract": "An abstract" } },
+    "meta_comment": null,
+    "meta_language": "en",
+    "meta_is_valid": true,
+    "withdrawal": [],
+    "param_proposal": null
   }
 ]

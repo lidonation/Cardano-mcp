@@ -1,14 +1,15 @@
 [
   {
     "drep_id": "drep1y9slwfmljfxq8wnfmvkl0hnzpuwnzqjq2ld4k6dqmgv5vwm4rjqy6q5gf",
-    "hex": "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+    "hex": "1234567890abcdef1234567890abcdef1234567890abcdef12345678",
     "has_script": false,
-    "registered": true,
-    "retired": false,
+    "drep_status": "registered",
     "deposit": "500000000",
-    "active_epoch_no": 448,
-    "meta_url": "https://example.com/drep.json",
-    "meta_hash": "def456",
-    "voting_power": "10000000000"
+    "active": true,
+    "expires_epoch_no": 470,
+    "amount": "10000000000",
+    "meta_url": null,
+    "meta_hash": null,
+    "live_delegator_count": 12
   }
 ]
